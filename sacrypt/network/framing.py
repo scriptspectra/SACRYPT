@@ -1,4 +1,3 @@
-
 """
 TCP message framing for SACRYPT.
 

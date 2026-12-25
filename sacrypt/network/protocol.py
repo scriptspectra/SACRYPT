@@ -15,6 +15,10 @@ from sacrypt.network.framing import (
 
 PROTOCOL_VERSION = 1
 
+CONNECTION_ATTEMPT_ID_BYTES = 16
+CONNECTION_ATTEMPT_ID_HEX_LENGTH = CONNECTION_ATTEMPT_ID_BYTES * 2
+_LOWERCASE_HEX_CHARS = frozenset("0123456789abcdef")
+
 MAX_NODE_ID_LENGTH = 128
 MAX_NETWORK_ID_LENGTH = 128
 MAX_PEERS_PER_MESSAGE = 1000
@@ -106,6 +110,23 @@ def _require_port(value: Any, field_name: str) -> None:
         raise InvalidMessageError(f"{field_name} must be between 1 and 65535")
 
 
+def _require_connection_attempt_id(value: Any, field_name: str) -> None:
+    """Validate a canonical 128-bit connection-attempt ID encoded as lowercase hex."""
+    if not isinstance(value, str):
+        raise InvalidMessageError(f"{field_name} must be a string")
+
+    if len(value) != CONNECTION_ATTEMPT_ID_HEX_LENGTH:
+        raise InvalidMessageError(
+            f"{field_name} must be exactly {CONNECTION_ATTEMPT_ID_HEX_LENGTH} "
+            "lowercase hexadecimal characters"
+        )
+
+    if any(ch not in _LOWERCASE_HEX_CHARS for ch in value):
+        raise InvalidMessageError(
+            f"{field_name} must contain only lowercase hexadecimal characters"
+        )
+
+
 def _validate_peer(peer: Any, index: int) -> None:
     if not isinstance(peer, dict):
         raise InvalidMessageError(f"peers[{index}] must be an object")
@@ -135,7 +156,13 @@ def _validate_payload(
     if msg_type in {MessageType.HELLO, MessageType.HELLO_ACK}:
         _require_exact_keys(
             payload,
-            {"node_id", "network_id", "listen_port", "chain_height"},
+            {
+                "node_id",
+                "network_id",
+                "listen_port",
+                "chain_height",
+                "connection_attempt_id",
+            },
             msg_type.value,
         )
 
@@ -156,6 +183,11 @@ def _validate_payload(
         _require_non_negative_integer(
             payload["chain_height"],
             "chain_height",
+        )
+
+        _require_connection_attempt_id(
+            payload["connection_attempt_id"],
+            "connection_attempt_id",
         )
 
     elif msg_type in {MessageType.PING, MessageType.PONG}:

@@ -3,7 +3,7 @@
 **A Modular, Distributed Proof-of-Work Blockchain**
 Building an independently operating, multi-node blockchain from first principles.
 
-> Last verified status: **4 / 61 milestones completed** (`118` passing tests).
+> Last verified status: **6 / 61 milestones completed** (`237` passing tests).
 
 ---
 
@@ -47,8 +47,8 @@ Allowing independent nodes to agree on the blockchain's history.
 Connecting independent nodes into a distributed network.
 - [x] TCP fundamentals and framing (`sacrypt/network/framing.py`, `tests/test_framing.py`)
 - [x] Application-level protocol (`sacrypt/network/protocol.py`, `tests/test_protocol.py`)
-- [ ] Peer connection lifecycle *(in progress: `handshake.py` + `connection.py`)*
-- [ ] Peer management
+- [x] Peer connection lifecycle (`sacrypt/network/handshake.py`, `sacrypt/network/connection.py`)
+- [x] Peer management (`sacrypt/network/peer_manager.py`, `docs/NETWORKING_SPEC.md`)
 - [ ] Message handling and dispatch
 - [ ] Node discovery
 - [ ] Message propagation

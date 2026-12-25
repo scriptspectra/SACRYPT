@@ -24,13 +24,19 @@ import pytest
 
 from sacrypt.network.handshake import (
     DEFAULT_HANDSHAKE_TIMEOUT,
+    AttemptIdMismatchError,
     HandshakeError,
+    HandshakeResult,
     NetworkMismatchError,
     NodeIdentity,
     SelfConnectionError,
     UnexpectedHandshakeMessageError,
+    decode_connection_attempt_id,
+    encode_connection_attempt_id,
+    generate_connection_attempt_id,
     perform_inbound_handshake,
     perform_outbound_handshake,
+    validate_connection_attempt_id,
 )
 from sacrypt.network.protocol import (
     Message,
@@ -60,6 +66,19 @@ NODE_OTHER_NETWORK = NodeIdentity(
     listen_port=8003,
     chain_height=5,
 )
+
+
+SAMPLE_ATTEMPT_ID = bytes.fromhex("0123456789abcdef0123456789abcdef")
+SAMPLE_ATTEMPT_ID_HEX = SAMPLE_ATTEMPT_ID.hex()
+
+
+def _hello_payload_with_attempt(
+    identity: NodeIdentity,
+    attempt_id_hex: str = SAMPLE_ATTEMPT_ID_HEX,
+) -> dict[str, object]:
+    payload = identity.to_hello_payload()
+    payload["connection_attempt_id"] = attempt_id_hex
+    return payload
 
 
 def _send_message(sock: socket.socket, message: Message) -> None:
@@ -176,16 +195,23 @@ def test_successful_bidirectional_handshake() -> None:
                 timeout=1.0,
             )
 
-            inbound_identity = perform_inbound_handshake(
+            inbound_result = perform_inbound_handshake(
                 remote_socket,
                 NODE_B,
                 timeout=1.0,
             )
 
-            outbound_identity = outbound_future.result(timeout=2.0)
+            outbound_result = outbound_future.result(timeout=2.0)
 
-        assert outbound_identity == NODE_B
-        assert inbound_identity == NODE_A
+        assert isinstance(outbound_result, HandshakeResult)
+        assert isinstance(inbound_result, HandshakeResult)
+        assert outbound_result.remote_identity == NODE_B
+        assert inbound_result.remote_identity == NODE_A
+        assert len(outbound_result.connection_attempt_id) == 16
+        assert (
+            outbound_result.connection_attempt_id
+            == inbound_result.connection_attempt_id
+        )
 
         assert local_socket.gettimeout() == 2.0
         assert remote_socket.gettimeout() == 2.0
@@ -220,7 +246,10 @@ def test_outbound_handshake_rejects_network_mismatch() -> None:
                 remote_socket,
                 Message(
                     msg_type=MessageType.HELLO_ACK,
-                    payload=NODE_OTHER_NETWORK.to_hello_payload(),
+                    payload=_hello_payload_with_attempt(
+                        NODE_OTHER_NETWORK,
+                        request.payload["connection_attempt_id"],
+                    ),
                 ),
             )
 
@@ -244,7 +273,7 @@ def test_inbound_handshake_rejects_network_mismatch() -> None:
             remote_socket,
             Message(
                 msg_type=MessageType.HELLO,
-                payload=NODE_OTHER_NETWORK.to_hello_payload(),
+                payload=_hello_payload_with_attempt(NODE_OTHER_NETWORK),
             ),
         )
 
@@ -287,7 +316,10 @@ def test_outbound_handshake_rejects_self_connection() -> None:
                 remote_socket,
                 Message(
                     msg_type=MessageType.HELLO_ACK,
-                    payload=NODE_A.to_hello_payload(),
+                    payload=_hello_payload_with_attempt(
+                        NODE_A,
+                        request.payload["connection_attempt_id"],
+                    ),
                 ),
             )
 
@@ -311,7 +343,7 @@ def test_inbound_handshake_rejects_self_connection() -> None:
             remote_socket,
             Message(
                 msg_type=MessageType.HELLO,
-                payload=NODE_A.to_hello_payload(),
+                payload=_hello_payload_with_attempt(NODE_A),
             ),
         )
 
@@ -534,6 +566,118 @@ def test_socket_timeout_is_restored_after_failure() -> None:
 
         assert local_socket.gettimeout() == 3.0
 
+    finally:
+        local_socket.close()
+        remote_socket.close()
+
+
+def test_generate_and_round_trip_connection_attempt_id() -> None:
+    """Generated attempt IDs must be 16 random bytes and round-trip cleanly."""
+    first = generate_connection_attempt_id()
+    second = generate_connection_attempt_id()
+
+    assert isinstance(first, bytes)
+    assert len(first) == 16
+    assert first != second
+    assert decode_connection_attempt_id(encode_connection_attempt_id(first)) == first
+
+
+@pytest.mark.parametrize(
+    ("bad_value", "expected_exc"),
+    [
+        (b"short", ValueError),
+        (b"\x00" * 17, ValueError),
+        ("0123456789abcdef0123456789abcdef", TypeError),
+        (123, TypeError),
+    ],
+)
+def test_validate_connection_attempt_id_rejects_invalid_bytes(
+    bad_value: object,
+    expected_exc: type[Exception],
+) -> None:
+    with pytest.raises(expected_exc):
+        validate_connection_attempt_id(bad_value)
+
+
+@pytest.mark.parametrize(
+    ("bad_hex", "expected_exc"),
+    [
+        ("", ValueError),
+        ("0123456789abcdef", ValueError),
+        ("0123456789ABCDEF0123456789abcdef", ValueError),
+        ("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", ValueError),
+        (b"\x00" * 16, TypeError),
+        (None, TypeError),
+    ],
+)
+def test_decode_connection_attempt_id_rejects_invalid_hex(
+    bad_hex: object,
+    expected_exc: type[Exception],
+) -> None:
+    with pytest.raises(expected_exc):
+        decode_connection_attempt_id(bad_hex)
+
+
+def test_explicit_connection_attempt_id_preserved_across_handshake() -> None:
+    """An explicit 16-byte attempt ID must be echoed and returned by both ends."""
+    local_socket, remote_socket = socket.socketpair()
+    explicit_id = bytes.fromhex("200000000000000000000000000000ff")
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            outbound_future = executor.submit(
+                perform_outbound_handshake,
+                local_socket,
+                NODE_A,
+                timeout=1.0,
+                connection_attempt_id=explicit_id,
+            )
+
+            inbound_result = perform_inbound_handshake(
+                remote_socket,
+                NODE_B,
+                timeout=1.0,
+            )
+
+            outbound_result = outbound_future.result(timeout=2.0)
+
+        assert outbound_result.connection_attempt_id == explicit_id
+        assert inbound_result.connection_attempt_id == explicit_id
+    finally:
+        local_socket.close()
+        remote_socket.close()
+
+
+def test_outbound_handshake_rejects_mismatched_echoed_attempt_id() -> None:
+    """The initiator must reject a HELLO_ACK that echoes a different attempt ID."""
+    local_socket, remote_socket = socket.socketpair()
+    sent_id = bytes.fromhex("11111111111111111111111111111111")
+    wrong_id_hex = "22222222222222222222222222222222"
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            outbound_future = executor.submit(
+                perform_outbound_handshake,
+                local_socket,
+                NODE_A,
+                timeout=1.0,
+                connection_attempt_id=sent_id,
+            )
+
+            request = recv_message(remote_socket)
+            assert request is not None
+            assert request.payload["connection_attempt_id"] == sent_id.hex()
+
+            _send_message(
+                remote_socket,
+                Message(
+                    msg_type=MessageType.HELLO_ACK,
+                    payload=_hello_payload_with_attempt(NODE_B, wrong_id_hex),
+                ),
+            )
+
+            with pytest.raises(AttemptIdMismatchError):
+                outbound_future.result(timeout=2.0)
     finally:
         local_socket.close()
         remote_socket.close()

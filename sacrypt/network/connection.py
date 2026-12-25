@@ -51,8 +51,10 @@ from typing import Self
 
 from sacrypt.network.handshake import (
     NodeIdentity,
+    generate_connection_attempt_id,
     perform_inbound_handshake,
     perform_outbound_handshake,
+    validate_connection_attempt_id,
 )
 from sacrypt.network.protocol import (
     Message,
@@ -240,6 +242,8 @@ class PeerConnection:
         remote_identity: NodeIdentity,
         remote_address: tuple[str, int],
         direction: ConnectionDirection,
+        *,
+        connection_attempt_id: bytes | None = None,
     ) -> None:
         """Initialize an already-established peer connection.
 
@@ -301,9 +305,16 @@ class PeerConnection:
                 "remote address port must be between 1 and 65535"
             )
 
+        validated_attempt_id = (
+            generate_connection_attempt_id()
+            if connection_attempt_id is None
+            else validate_connection_attempt_id(connection_attempt_id)
+        )
+
         self.remote_identity = remote_identity
         self.remote_address = (host, port)
         self.direction = direction
+        self.connection_attempt_id = validated_attempt_id
 
         self.connected_at = time.monotonic()
         self._last_seen = self.connected_at
@@ -326,6 +337,7 @@ class PeerConnection:
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         handshake_timeout: float = DEFAULT_HANDSHAKE_TIMEOUT,
         read_timeout: float | None = DEFAULT_READ_TIMEOUT,
+        connection_attempt_id: bytes | None = None,
     ) -> Self:
         """Establish an outbound TCP connection and complete its handshake.
 
@@ -417,10 +429,11 @@ class PeerConnection:
         )
 
         try:
-            remote_identity = perform_outbound_handshake(
+            handshake_result = perform_outbound_handshake(
                 sock,
                 local,
                 timeout=handshake_timeout,
+                connection_attempt_id=connection_attempt_id,
             )
 
             sock.settimeout(normalized_read_timeout)
@@ -431,9 +444,10 @@ class PeerConnection:
 
             return cls(
                 sock=sock,
-                remote_identity=remote_identity,
+                remote_identity=handshake_result.remote_identity,
                 remote_address=(remote_host, remote_port),
                 direction=ConnectionDirection.OUTBOUND,
+                connection_attempt_id=handshake_result.connection_attempt_id,
             )
 
         except BaseException:
@@ -498,17 +512,21 @@ class PeerConnection:
         if not isinstance(sock, socket.socket):
             raise TypeError("sock must be a socket.socket instance")
 
-        if not isinstance(local, NodeIdentity):
-            raise TypeError("local must be a NodeIdentity")
 
-        normalized_read_timeout = _validate_positive_timeout(
-            read_timeout,
-            field_name="read_timeout",
-            allow_none=True,
-        )
+        if not isinstance(sock, socket.socket):
+            raise TypeError("sock must be a socket.socket instance")
 
         try:
-            remote_identity = perform_inbound_handshake(
+            if not isinstance(local, NodeIdentity):
+                raise TypeError("local must be a NodeIdentity")
+
+            normalized_read_timeout = _validate_positive_timeout(
+                read_timeout,
+                field_name="read_timeout",
+                allow_none=True,
+            )
+
+            handshake_result = perform_inbound_handshake(
                 sock,
                 local,
                 timeout=handshake_timeout,
@@ -518,9 +536,10 @@ class PeerConnection:
 
             return cls(
                 sock=sock,
-                remote_identity=remote_identity,
+                remote_identity=handshake_result.remote_identity,
                 remote_address=remote_address,
                 direction=ConnectionDirection.INBOUND,
+                connection_attempt_id=handshake_result.connection_attempt_id,
             )
 
         except BaseException:
@@ -655,6 +674,12 @@ class PeerConnection:
 
             try:
                 message = recv_message(self._sock)
+
+            except socket.timeout:
+                if self.state is ConnectionState.CLOSED:
+                    return None
+
+                raise
 
             except OSError:
                 # close() may have been called by another thread while

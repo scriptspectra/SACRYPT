@@ -28,6 +28,9 @@ from sacrypt.network.protocol import (
 )
 
 
+VALID_ATTEMPT_ID = "0123456789abcdef0123456789abcdef"
+
+
 @pytest.fixture
 def hello_message():
     return Message(
@@ -37,6 +40,7 @@ def hello_message():
             "network_id": "sacrypt-devnet",
             "listen_port": 5001,
             "chain_height": 0,
+            "connection_attempt_id": VALID_ATTEMPT_ID,
         },
     )
 
@@ -51,6 +55,7 @@ def valid_messages():
                 "network_id": "sacrypt-devnet",
                 "listen_port": 5001,
                 "chain_height": 10,
+                "connection_attempt_id": VALID_ATTEMPT_ID,
             },
         ),
         Message(
@@ -60,6 +65,7 @@ def valid_messages():
                 "network_id": "sacrypt-devnet",
                 "listen_port": 5002,
                 "chain_height": 12,
+                "connection_attempt_id": VALID_ATTEMPT_ID,
             },
         ),
         Message(MessageType.PING, {"nonce": 12345}),
@@ -114,6 +120,7 @@ def test_utf8_encoding():
             "network_id": "sacrypt-devnet",
             "listen_port": 5001,
             "chain_height": 0,
+            "connection_attempt_id": VALID_ATTEMPT_ID,
         },
     )
 
@@ -285,6 +292,7 @@ def test_invalid_hello_port(port):
                 "network_id": "sacrypt-devnet",
                 "listen_port": port,
                 "chain_height": 0,
+                "connection_attempt_id": VALID_ATTEMPT_ID,
             },
         )
 
@@ -297,6 +305,7 @@ def test_missing_hello_node_id():
                 "network_id": "sacrypt-devnet",
                 "listen_port": 5001,
                 "chain_height": 0,
+                "connection_attempt_id": VALID_ATTEMPT_ID,
             },
         )
 
@@ -311,6 +320,7 @@ def test_invalid_node_id(node_id):
                 "network_id": "sacrypt-devnet",
                 "listen_port": 5001,
                 "chain_height": 0,
+                "connection_attempt_id": VALID_ATTEMPT_ID,
             },
         )
 
@@ -325,6 +335,7 @@ def test_invalid_chain_height(height):
                 "network_id": "sacrypt-devnet",
                 "listen_port": 5001,
                 "chain_height": height,
+                "connection_attempt_id": VALID_ATTEMPT_ID,
             },
         )
 
@@ -338,7 +349,51 @@ def test_extra_hello_payload_field():
                 "network_id": "sacrypt-devnet",
                 "listen_port": 5001,
                 "chain_height": 0,
+                "connection_attempt_id": VALID_ATTEMPT_ID,
                 "admin": True,
+            },
+        )
+
+
+@pytest.mark.parametrize("msg_type", [MessageType.HELLO, MessageType.HELLO_ACK])
+def test_missing_connection_attempt_id_rejected(msg_type):
+    with pytest.raises(InvalidMessageError):
+        Message(
+            msg_type,
+            {
+                "node_id": "node-1",
+                "network_id": "sacrypt-devnet",
+                "listen_port": 5001,
+                "chain_height": 0,
+            },
+        )
+
+
+@pytest.mark.parametrize("msg_type", [MessageType.HELLO, MessageType.HELLO_ACK])
+@pytest.mark.parametrize(
+    "bad_attempt_id",
+    [
+        "",
+        "0123456789abcdef",
+        "0123456789abcdef0123456789abcdef00",
+        "0123456789ABCDEF0123456789abcdef",
+        "0x0123456789abcdef0123456789abcd",
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        " 123456789abcdef0123456789abcdef",
+        12345,
+        None,
+    ],
+)
+def test_invalid_connection_attempt_id_rejected(msg_type, bad_attempt_id):
+    with pytest.raises(InvalidMessageError):
+        Message(
+            msg_type,
+            {
+                "node_id": "node-1",
+                "network_id": "sacrypt-devnet",
+                "listen_port": 5001,
+                "chain_height": 0,
+                "connection_attempt_id": bad_attempt_id,
             },
         )
 
@@ -471,6 +526,7 @@ def test_real_tcp_message_exchange(hello_message):
             "network_id": "sacrypt-devnet",
             "listen_port": 5002,
             "chain_height": 0,
+            "connection_attempt_id": VALID_ATTEMPT_ID,
         },
     )
 

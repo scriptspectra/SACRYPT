@@ -46,11 +46,14 @@ not implement TCP connection establishment or peer management.
 """
 
 import math
+import secrets
 from dataclasses import dataclass
 from collections.abc import Mapping
 from typing import Any
 
 from sacrypt.network.protocol import (
+    CONNECTION_ATTEMPT_ID_BYTES,
+    CONNECTION_ATTEMPT_ID_HEX_LENGTH,
     Message,
     MessageType,
     ProtocolError,
@@ -60,6 +63,7 @@ from sacrypt.network.protocol import (
 
 
 DEFAULT_HANDSHAKE_TIMEOUT = 5.0
+_LOWERCASE_HEX_CHARS = frozenset("0123456789abcdef")
 
 _IDENTITY_FIELDS = {
     "node_id",
@@ -67,6 +71,85 @@ _IDENTITY_FIELDS = {
     "listen_port",
     "chain_height",
 }
+
+
+def generate_connection_attempt_id() -> bytes:
+    """Generate a cryptographically random 128-bit connection-attempt identifier.
+
+    Each outbound TCP connection attempt receives its own unique 16-byte
+    identifier so both endpoints can deterministically resolve simultaneous
+    duplicate connections. This value is not an authentication credential.
+
+    Returns:
+        Exactly 16 random bytes produced by Python's secrets module.
+    """
+    return secrets.token_bytes(CONNECTION_ATTEMPT_ID_BYTES)
+
+
+def validate_connection_attempt_id(attempt_id: Any) -> bytes:
+    """Validate an internal 128-bit connection-attempt identifier.
+
+    Args:
+        attempt_id:
+            Candidate identifier expected to be an exact 16-byte value.
+
+    Returns:
+        The validated 16-byte identifier unchanged.
+
+    Raises:
+        TypeError: If attempt_id is not a bytes instance.
+        ValueError: If attempt_id is not exactly 16 bytes long.
+    """
+    if not isinstance(attempt_id, bytes):
+        raise TypeError("connection_attempt_id must be bytes")
+
+    if len(attempt_id) != CONNECTION_ATTEMPT_ID_BYTES:
+        raise ValueError(
+            "connection_attempt_id must be exactly "
+            f"{CONNECTION_ATTEMPT_ID_BYTES} bytes"
+        )
+
+    return attempt_id
+
+
+def encode_connection_attempt_id(attempt_id: bytes) -> str:
+    """Encode a 16-byte connection-attempt ID as canonical lowercase hex."""
+    validated = validate_connection_attempt_id(attempt_id)
+    return validated.hex()
+
+
+def decode_connection_attempt_id(value: Any) -> bytes:
+    """Decode a canonical 32-char lowercase hex connection-attempt ID to bytes.
+
+    Invalid lengths, uppercase characters, whitespace, or non-hexadecimal
+    characters are rejected without silent normalization.
+
+    Args:
+        value:
+            Hexadecimal string received from a protocol payload.
+
+    Returns:
+        The decoded 16-byte identifier.
+
+    Raises:
+        TypeError: If value is not a string.
+        ValueError: If value is not exactly 32 lowercase hex characters.
+    """
+    if not isinstance(value, str):
+        raise TypeError("connection_attempt_id must be a string")
+
+    if len(value) != CONNECTION_ATTEMPT_ID_HEX_LENGTH:
+        raise ValueError(
+            "connection_attempt_id must be exactly "
+            f"{CONNECTION_ATTEMPT_ID_HEX_LENGTH} lowercase hex characters"
+        )
+
+    if any(ch not in _LOWERCASE_HEX_CHARS for ch in value):
+        raise ValueError(
+            "connection_attempt_id must contain only lowercase hex characters"
+        )
+
+    return bytes.fromhex(value)
 
 
 class HandshakeError(ProtocolError):
@@ -102,6 +185,30 @@ class UnexpectedHandshakeMessageError(HandshakeError):
     HELLO. Receiving PING or another message instead is a protocol
     violation for the current handshake state.
     """
+
+
+class AttemptIdMismatchError(HandshakeError):
+    """Raised when HELLO_ACK does not echo the initiator's connection_attempt_id."""
+
+
+@dataclass(frozen=True)
+class HandshakeResult:
+    """Validated outcome of a completed inbound or outbound peer handshake.
+
+    Attributes:
+        remote_identity:
+            Validated identity advertised by the remote node.
+        connection_attempt_id:
+            Canonical 16-byte identifier bound to this physical TCP attempt.
+    """
+
+    remote_identity: NodeIdentity
+    connection_attempt_id: bytes
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.remote_identity, NodeIdentity):
+            raise TypeError("remote_identity must be a NodeIdentity")
+        validate_connection_attempt_id(self.connection_attempt_id)
 
 
 @dataclass(frozen=True)
@@ -340,68 +447,88 @@ def _require_message_type(
         )
 
 
+def _extract_handshake_data(
+    payload: Mapping[str, Any],
+    local: NodeIdentity,
+) -> tuple[NodeIdentity, bytes]:
+    """Extract and validate both remote identity and attempt ID from a handshake payload."""
+    if not isinstance(payload, Mapping):
+        raise HandshakeError("handshake payload must be a mapping")
+
+    if "connection_attempt_id" not in payload:
+        raise HandshakeError("missing connection_attempt_id in handshake payload")
+
+    try:
+        attempt_id = decode_connection_attempt_id(
+            payload["connection_attempt_id"]
+        )
+    except (TypeError, ValueError) as exc:
+        raise HandshakeError(
+            f"invalid connection_attempt_id: {exc}"
+        ) from exc
+
+    identity_payload = {
+        key: payload[key] for key in payload if key != "connection_attempt_id"
+    }
+    remote = _validate_remote_identity(identity_payload, local)
+    return remote, attempt_id
+
+
 def perform_outbound_handshake(
     sock: Any,
     local: NodeIdentity,
     *,
     timeout: float = DEFAULT_HANDSHAKE_TIMEOUT,
-) -> NodeIdentity:
+    connection_attempt_id: bytes | None = None,
+) -> HandshakeResult:
     """Perform the initiating side of the SACRYPT peer handshake.
 
-    This function is called by a node after it has established a TCP
-    connection to another node.
-
-    The initiating node sends HELLO and waits for HELLO_ACK. It only
-    considers the remote identity acceptable after validating the
-    acknowledgement.
+    The initiating node generates (or uses the supplied) 128-bit
+    connection_attempt_id, sends HELLO, and waits for HELLO_ACK. It
+    verifies that the responder echoes the exact same attempt ID and
+    presents a compatible remote identity.
 
     The socket's original timeout is restored before this function
-    returns or raises an exception. This is important because the
-    socket may be reused by a peer connection manager after handshaking.
+    returns or raises an exception.
 
     Args:
         sock:
             Connected, blocking socket used to communicate with the
             remote node.
-
         local:
             Identity of the node initiating the connection.
-
         timeout:
             Maximum duration, in seconds, for each blocking socket
             operation during the handshake.
+        connection_attempt_id:
+            Optional explicit 16-byte connection-attempt ID. When None,
+            a fresh cryptographically random ID is generated.
 
     Returns:
-        The validated identity advertised by the remote node.
-
-    Raises:
-        TypeError: If local is not a NodeIdentity or timeout has an
-            unsupported type.
-        ValueError: If timeout is not finite and positive.
-        HandshakeError: If the connection closes, the remote identity
-            is invalid, or the handshake cannot be completed.
-        UnexpectedHandshakeMessageError: If the remote node responds
-            with a message other than HELLO_ACK.
-        NetworkMismatchError: If the remote node belongs to another
-            network.
-        SelfConnectionError: If the remote node identifies itself as
-            the local node.
-        TimeoutError: If a socket operation exceeds the configured
-            timeout.
-        OSError: If a socket operation fails.
+        HandshakeResult containing the validated remote NodeIdentity and
+        the 16-byte connection_attempt_id for this physical connection.
     """
     if not isinstance(local, NodeIdentity):
         raise TypeError("local must be a NodeIdentity")
 
     normalized_timeout = _validate_timeout(timeout)
+    attempt_id = (
+        generate_connection_attempt_id()
+        if connection_attempt_id is None
+        else validate_connection_attempt_id(connection_attempt_id)
+    )
     previous_timeout = sock.gettimeout()
 
     try:
         sock.settimeout(normalized_timeout)
 
+        hello_payload = local.to_hello_payload()
+        hello_payload["connection_attempt_id"] = encode_connection_attempt_id(
+            attempt_id
+        )
         hello = Message(
             msg_type=MessageType.HELLO,
-            payload=local.to_hello_payload(),
+            payload=hello_payload,
         )
         send_message(sock, hello)
 
@@ -414,7 +541,19 @@ def perform_outbound_handshake(
 
         _require_message_type(response, MessageType.HELLO_ACK)
 
-        return _validate_remote_identity(response.payload, local)
+        remote, echoed_attempt_id = _extract_handshake_data(
+            response.payload, local
+        )
+
+        if echoed_attempt_id != attempt_id:
+            raise AttemptIdMismatchError(
+                "HELLO_ACK echoed a different connection_attempt_id"
+            )
+
+        return HandshakeResult(
+            remote_identity=remote,
+            connection_attempt_id=attempt_id,
+        )
 
     finally:
         sock.settimeout(previous_timeout)
@@ -425,17 +564,12 @@ def perform_inbound_handshake(
     local: NodeIdentity,
     *,
     timeout: float = DEFAULT_HANDSHAKE_TIMEOUT,
-) -> NodeIdentity:
+) -> HandshakeResult:
     """Perform the receiving side of the SACRYPT peer handshake.
 
-    This function is called by a node after accepting an incoming TCP
-    connection from another node.
-
     The receiving node waits for HELLO, validates the advertised remote
-    identity, and sends HELLO_ACK only after successful validation.
-
-    In particular, a node must not acknowledge a peer that belongs to
-    another network or identifies itself as the local node.
+    identity and connection_attempt_id, and sends HELLO_ACK echoing the
+    exact same connection_attempt_id only after all checks succeed.
 
     The socket's original timeout is restored before this function
     returns or raises an exception.
@@ -443,32 +577,15 @@ def perform_inbound_handshake(
     Args:
         sock:
             Accepted TCP connection socket.
-
         local:
             Identity of the node accepting the connection.
-
         timeout:
             Maximum duration, in seconds, for each blocking socket
             operation during the handshake.
 
     Returns:
-        The validated identity advertised by the connecting node.
-
-    Raises:
-        TypeError: If local is not a NodeIdentity or timeout has an
-            unsupported type.
-        ValueError: If timeout is not finite and positive.
-        HandshakeError: If the connection closes or the remote identity
-            is invalid.
-        UnexpectedHandshakeMessageError: If the remote node sends a
-            message other than HELLO.
-        NetworkMismatchError: If the remote node belongs to another
-            network.
-        SelfConnectionError: If the remote node identifies itself as
-            the local node.
-        TimeoutError: If a socket operation exceeds the configured
-            timeout.
-        OSError: If a socket operation fails.
+        HandshakeResult containing the validated remote NodeIdentity and
+        the 16-byte connection_attempt_id received from the initiator.
     """
     if not isinstance(local, NodeIdentity):
         raise TypeError("local must be a NodeIdentity")
@@ -488,15 +605,22 @@ def perform_inbound_handshake(
 
         _require_message_type(request, MessageType.HELLO)
 
-        remote = _validate_remote_identity(request.payload, local)
+        remote, attempt_id = _extract_handshake_data(request.payload, local)
 
+        ack_payload = local.to_hello_payload()
+        ack_payload["connection_attempt_id"] = encode_connection_attempt_id(
+            attempt_id
+        )
         acknowledgement = Message(
             msg_type=MessageType.HELLO_ACK,
-            payload=local.to_hello_payload(),
+            payload=ack_payload,
         )
         send_message(sock, acknowledgement)
 
-        return remote
+        return HandshakeResult(
+            remote_identity=remote,
+            connection_attempt_id=attempt_id,
+        )
 
     finally:
         sock.settimeout(previous_timeout)
