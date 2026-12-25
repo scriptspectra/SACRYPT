@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import json
@@ -8,7 +7,7 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any
 
-from network.framing import (
+from sacrypt.network.framing import (
     DEFAULT_MAX_MESSAGE_SIZE,
     recv_frame,
     send_frame,
@@ -264,6 +263,20 @@ def _reject_duplicate_keys(
     return result
 
 
+def _validate_json_keys(value: Any) -> None:
+    """Recursively reject non-string dict keys before JSON serialization."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise InvalidMessageError(
+                    f"JSON object keys must be strings, got {type(key).__name__}"
+                )
+            _validate_json_keys(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_json_keys(item)
+
+
 @dataclass(frozen=True)
 class Message:
     msg_type: MessageType
@@ -288,6 +301,7 @@ class Message:
             raise InvalidMessageError("Payload must be a dictionary")
 
         try:
+            _validate_json_keys(self.payload)
             copied_payload = json.loads(
                 json.dumps(
                     self.payload,

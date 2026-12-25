@@ -2,7 +2,7 @@
 
 import pytest
 
-from core.block import (
+from sacrypt.core.block import (
     GENESIS_PREVIOUS_HASH,
     Block,
     BlockHeader,

@@ -21,7 +21,7 @@ import threading
 
 import pytest
 
-from network.framing import (
+from sacrypt.network.framing import (
     DEFAULT_MAX_MESSAGE_SIZE,
     HEADER_FORMAT,
     HEADER_SIZE,

@@ -7,13 +7,13 @@ import threading
 
 import pytest
 
-from network.framing import (
+from sacrypt.network.framing import (
     IncompleteReadError,
     MessageTooLargeError,
     send_frame,
 )
 
-from network.protocol import (
+from sacrypt.network.protocol import (
     PROTOCOL_VERSION,
     InvalidEncodingError,
     InvalidMessageError,
@@ -579,3 +579,16 @@ def test_encoded_message_is_valid_json(hello_message):
     assert parsed["version"] == 1
     assert parsed["type"] == "HELLO"
     assert isinstance(parsed["payload"], dict)
+
+
+def test_message_rejects_top_level_non_string_dict_key():
+    with pytest.raises(InvalidMessageError):
+        Message(MessageType.PING, {1: 123})
+
+
+def test_message_rejects_nested_non_string_dict_key():
+    with pytest.raises(InvalidMessageError):
+        Message(
+            MessageType.NEW_TX,
+            {"transaction": {"inputs": [{1: "bad_key"}]}},
+        )
