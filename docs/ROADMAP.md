@@ -3,26 +3,26 @@
 **A Modular, Distributed Proof-of-Work Blockchain**
 Building an independently operating, multi-node blockchain from first principles.
 
-> Last verified status: **6 / 61 milestones completed** (`237` passing tests).
+> Last verified status: **11 / 61 milestones completed** (`327` passing tests).
 
 ---
 
 ## Part 1 — Blockchain Core
 The fundamental data structures and rules of the blockchain.
 - [x] Block and block headers (`sacrypt/core/block.py` — v0.1; to be upgraded with Merkle root & binary layout)
-- [x] Cryptographic hashing (SHA-256 deterministic hashing; to be extended with domain separation)
+- [x] Cryptographic hashing (`sacrypt/crypto/hashing.py` — domain-separated SHA-256)
 - [ ] Transactions
-- [ ] Merkle trees
+- [x] Merkle trees (`sacrypt/core/merkle.py`, `tests/test_merkle.py`)
 - [ ] Genesis block
 - [ ] Chain validation
 
 ## Part 2 — Cryptography and Identity
 Establishing ownership, identity and transaction authenticity.
-- [ ] Public/private key cryptography
-- [ ] Digital signatures
-- [ ] Address generation
-- [ ] Transaction signing
-- [ ] Signature verification
+- [x] Public/private key cryptography (`sacrypt/crypto/identity.py`)
+- [x] Digital signatures (`sacrypt/crypto/signatures.py`)
+- [x] Address generation (`sacrypt/crypto/identity.py` — `sac1` format)
+- [ ] Transaction signing *(next up: `transactions/`)*
+- [x] Signature verification (`sacrypt/crypto/signatures.py`, `tests/test_signatures.py`)
 - [ ] Key management
 
 ## Part 3 — Transaction and State Engine
